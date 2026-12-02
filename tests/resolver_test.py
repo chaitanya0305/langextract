@@ -2752,6 +2752,63 @@ class MonotonicExactAlignmentTest(parameterized.TestCase):
     self.assertEqual(extraction.char_interval.start_pos, 100)
 
 
+class LcsFuzzyRepeatedMentionTest(absltest.TestCase):
+  """LCS fuzzy phase: repeated mentions align to successive occurrences."""
+
+  _SOURCE = (
+      "Started lisinopril 10 mg daily in March. In June, lisinopril 10 mg"
+      " daily was continued."
+  )
+
+  def _align(self, texts, source, **kwargs):
+    groups = resolver_lib.WordAligner().align_extractions(
+        [[_entity(t)] for t in texts], source, **kwargs
+    )
+    return [e for group in groups for e in group]
+
+  def test_repeated_fuzzy_mentions_align_to_successive_occurrences(self):
+    first_start = self._SOURCE.index("lisinopril")
+    second_start = self._SOURCE.index("lisinopril", first_start + 1)
+
+    first, second = self._align(
+        ["on lisinopril 10 mg daily", "on lisinopril 10 mg daily"],
+        self._SOURCE,
+    )
+
+    self.assertIs(first.alignment_status, data.AlignmentStatus.MATCH_FUZZY)
+    self.assertIs(second.alignment_status, data.AlignmentStatus.MATCH_FUZZY)
+    self.assertEqual(first.char_interval.start_pos, first_start)
+    self.assertEqual(second.char_interval.start_pos, second_start)
+    self.assertEqual(
+        self._SOURCE[
+            second.char_interval.start_pos : second.char_interval.end_pos
+        ],
+        "lisinopril 10 mg daily",
+    )
+
+  def test_offsets_applied_to_successive_fuzzy_occurrences(self):
+    second_start = self._SOURCE.index("lisinopril", 10)
+
+    _, second = self._align(
+        ["on lisinopril 10 mg daily", "on lisinopril 10 mg daily"],
+        self._SOURCE,
+        token_offset=5,
+        char_offset=100,
+    )
+
+    self.assertEqual(second.char_interval.start_pos, 100 + second_start)
+
+  def test_duplicate_fuzzy_extraction_of_single_mention_shares_span(self):
+    source = "Started lisinopril 10 mg daily in March."
+
+    first, second = self._align(
+        ["on lisinopril 10 mg daily", "on lisinopril 10 mg daily"], source
+    )
+
+    self.assertIs(second.alignment_status, data.AlignmentStatus.MATCH_FUZZY)
+    self.assertEqual(second.char_interval, first.char_interval)
+
+
 class _DummyResolver(resolver_lib.AbstractResolver):
   """Minimal concrete AbstractResolver subclass for default-constraint tests."""
 

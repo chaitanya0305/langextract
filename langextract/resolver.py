@@ -765,6 +765,7 @@ class WordAligner:
       fuzzy_alignment_threshold: float = _FUZZY_ALIGNMENT_MIN_THRESHOLD,
       fuzzy_alignment_min_density: float = _FUZZY_ALIGNMENT_MIN_DENSITY,
       tokenizer_impl: tokenizer_lib.Tokenizer | None = None,
+      claimed_token_indices: set[int] | None = None,
   ) -> data.Extraction | None:
     """Fuzzy-align an extraction using LCS DP with coverage/density gates.
 
@@ -777,6 +778,10 @@ class WordAligner:
       fuzzy_alignment_threshold: Minimum coverage fraction for acceptance.
       fuzzy_alignment_min_density: Minimum matched-to-span density.
       tokenizer_impl: Optional tokenizer instance.
+      claimed_token_indices: Source token indices already taken by earlier
+        fuzzy matches. When the best span overlaps them, an equally good span
+        outside them is preferred, so repeated mentions map to successive
+        occurrences instead of all landing on the first one.
 
     Returns:
       The aligned extraction on success, None otherwise.
@@ -797,22 +802,37 @@ class WordAligner:
         len(extraction_tokens),
     )
 
-    # Try spans by decreasing match count: a sparse max-match span may fail
-    # the density gate while a denser sub-match span still passes coverage.
-    spans = _best_lcs_spans(source_tokens_norm, extraction_tokens_norm)
-    accepted: LcsSpan | None = None
-    for k in sorted(spans.keys(), reverse=True):
-      candidate = spans[k]
-      if _accept_lcs_match(
-          candidate,
-          len(extraction_tokens_norm),
-          threshold=fuzzy_alignment_threshold,
-          min_density=fuzzy_alignment_min_density,
-      ):
-        accepted = candidate
-        break
+    def best_accepted_span(source: Sequence[str]) -> LcsSpan | None:
+      # Try spans by decreasing match count: a sparse max-match span may fail
+      # the density gate while a denser sub-match span still passes coverage.
+      spans = _best_lcs_spans(source, extraction_tokens_norm)
+      for k in sorted(spans.keys(), reverse=True):
+        candidate = spans[k]
+        if _accept_lcs_match(
+            candidate,
+            len(extraction_tokens_norm),
+            threshold=fuzzy_alignment_threshold,
+            min_density=fuzzy_alignment_min_density,
+        ):
+          return candidate
+      return None
+
+    accepted = best_accepted_span(source_tokens_norm)
     if accepted is None:
       return None
+
+    if claimed_token_indices and any(
+        i in claimed_token_indices
+        for i in range(accepted.start, accepted.end + 1)
+    ):
+      # An empty string never equals a token, so claimed tokens cannot match.
+      unclaimed_source = [
+          "" if i in claimed_token_indices else token
+          for i, token in enumerate(source_tokens_norm)
+      ]
+      alternative = best_accepted_span(unclaimed_source)
+      if alternative is not None and alternative.matches >= accepted.matches:
+        accepted = alternative
 
     extraction.token_interval = tokenizer_lib.TokenInterval(
         start_index=accepted.start + token_offset,
@@ -1076,6 +1096,8 @@ class WordAligner:
           if fuzzy_alignment_algorithm == _FUZZY_ALGORITHM_LCS
           else None
       )
+      # Chunk-local source token indices taken by fuzzy matches so far.
+      fuzzy_claimed: set[int] = set()
       for extraction in unaligned_extractions:
         if fuzzy_alignment_algorithm == _FUZZY_ALGORITHM_LCS:
           aligned_extraction = self._lcs_fuzzy_align_extraction(
@@ -1087,7 +1109,16 @@ class WordAligner:
               fuzzy_alignment_threshold=fuzzy_alignment_threshold,
               fuzzy_alignment_min_density=fuzzy_alignment_min_density,
               tokenizer_impl=tokenizer_impl,
+              claimed_token_indices=fuzzy_claimed,
           )
+          if aligned_extraction is not None:
+            fuzzy_claimed.update(
+                range(
+                    aligned_extraction.token_interval.start_index
+                    - token_offset,
+                    aligned_extraction.token_interval.end_index - token_offset,
+                )
+            )
         else:
           aligned_extraction = self._fuzzy_align_extraction(
               extraction,
